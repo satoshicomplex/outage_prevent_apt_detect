@@ -1,0 +1,788 @@
+#!/usr/bin/env python3
+"""
+btc_watchtower.py - unauthorized-spend detector and RBF responder
+for Bitcoin addresses YOU control.
+
+What it does
+  1. Watches a list of your addresses (mempool AND recent confirmed history),
+     with failover across several Esplora APIs (mempool.space, blockstream.info,
+     or your own self-hosted Esplora / mempool instance).
+  2. Classifies every spend:
+       INFO      - txid was pre-registered as authorized by your team
+       WARNING   - not pre-registered, but every output goes to your own addresses
+       CRITICAL  - money leaving to an unknown destination -> incident
+  3. On a CRITICAL unconfirmed spend, builds a competing (RBF) transaction that
+     spends the SAME inputs to your SAFE_DESTINATION at a higher fee, signs it
+     with your own Bitcoin Core wallet, checks it with testmempoolaccept and
+     broadcasts it (only when "armed": true; dry-run by default).
+  4. Keeps tracking the race: if the attacker re-bids, it bumps again, up to a
+     hard fee cap you set. Reports win / loss when a block settles it.
+  5. Optionally sweeps every other UTXO on the watchlist to the safe address the
+     moment an incident starts (if one key is compromised, assume all are).
+  6. Audits the watchlist at start-up for quantum exposure (public key already
+     visible on-chain: Taproot addresses, or reused addresses that hold funds).
+  7. Alerts to any number of webhooks (Slack / Discord / generic JSON) with
+     retries, and raises an alarm if the monitor itself goes blind.
+
+Keys never touch this script. Signing is done by Bitcoin Core's wallet
+(which can hold a descriptor wallet, or be backed by an external signer / HSM).
+Core can only sign for keys it holds, so the responder cannot spend anything
+that is not already yours.
+
+Requirements: Python 3.9+, `requests`. Bitcoin Core 28+ (full-RBF default)
+for the responder; detection alone works without a node.
+
+Usage
+  python3 btc_watchtower.py --config watchtower.json
+  python3 btc_watchtower.py --config watchtower.json --audit-only
+  python3 btc_watchtower.py --config watchtower.json --test-alert
+  python3 btc_watchtower.py --write-example-config watchtower.json
+
+RPC credentials come from the environment, never the config file:
+  BTC_RPC_USER / BTC_RPC_PASS   or   BTC_RPC_COOKIE=/path/to/.cookie
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import math
+import os
+import signal
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from decimal import ROUND_DOWN, Decimal
+from pathlib import Path
+from typing import Any, Optional
+
+import requests
+
+SATS_PER_BTC = 100_000_000
+DUST_LIMIT_SATS = 546  # conservative for any output type
+
+log = logging.getLogger("watchtower")
+
+
+# --------------------------------------------------------------------------- #
+# Config
+# --------------------------------------------------------------------------- #
+EXAMPLE_CONFIG: dict[str, Any] = {
+    "network": "mainnet",
+    "watch_addresses": [
+        "bc1qexampleaddress1xxxxxxxxxxxxxxxxxxxxxxxxx",
+        "bc1qexampleaddress2xxxxxxxxxxxxxxxxxxxxxxxxx",
+    ],
+    "safe_destination": "bc1qsafedestinationaddressxxxxxxxxxxxxxxxx",
+    "allowed_destinations": [],
+    "esplora_endpoints": [
+        "https://mempool.space/api",
+        "https://blockstream.info/api",
+    ],
+    "poll_interval_seconds": 8,
+    "max_blind_polls": 5,
+    "state_file": "watchtower_state.json",
+    "authorized_txids_file": "authorized_txids.txt",
+    "log_file": "watchtower.log",
+    "webhooks": [
+        {"url": "https://hooks.slack.com/services/XXX", "kind": "slack"},
+        {"url": "https://discord.com/api/webhooks/XXX", "kind": "discord"},
+    ],
+    "responder": {
+        "enabled": True,
+        "armed": False,
+        "rpc_url": "http://127.0.0.1:8332/wallet/hot",
+        "bump_multiplier": 1.5,
+        "min_bump_sat_vb": 25,
+        "max_fee_fraction": 0.5,
+        "max_bump_rounds": 10,
+        "sweep_all_on_incident": True,
+    },
+}
+
+
+@dataclass
+class ResponderCfg:
+    enabled: bool = True
+    armed: bool = False
+    rpc_url: str = "http://127.0.0.1:8332"
+    bump_multiplier: float = 1.5
+    min_bump_sat_vb: float = 25.0
+    max_fee_fraction: float = 0.5   # 1.0 = willing to burn everything to fees
+    max_bump_rounds: int = 10
+    sweep_all_on_incident: bool = True
+
+
+@dataclass
+class Config:
+    watch_addresses: list[str]
+    safe_destination: str
+    network: str = "mainnet"
+    allowed_destinations: list[str] = field(default_factory=list)
+    esplora_endpoints: list[str] = field(default_factory=lambda: ["https://mempool.space/api"])
+    poll_interval_seconds: float = 8.0
+    max_blind_polls: int = 5
+    state_file: str = "watchtower_state.json"
+    authorized_txids_file: str = "authorized_txids.txt"
+    log_file: Optional[str] = "watchtower.log"
+    webhooks: list[dict[str, str]] = field(default_factory=list)
+    responder: ResponderCfg = field(default_factory=ResponderCfg)
+
+    @classmethod
+    def load(cls, path: str) -> "Config":
+        raw = json.loads(Path(path).read_text())
+        resp = ResponderCfg(**raw.pop("responder", {}))
+        cfg = cls(**raw, responder=resp)
+        cfg.validate()
+        return cfg
+
+    def validate(self) -> None:
+        prefixes = {"mainnet": ("bc1", "1", "3"), "testnet": ("tb1", "m", "n", "2"),
+                    "signet": ("tb1", "m", "n", "2"), "regtest": ("bcrt1", "m", "n", "2")}
+        ok = prefixes.get(self.network)
+        if not ok:
+            raise ValueError(f"unknown network {self.network!r}")
+        if not self.watch_addresses:
+            raise ValueError("watch_addresses is empty")
+        if len(set(self.watch_addresses)) != len(self.watch_addresses):
+            raise ValueError("watch_addresses contains duplicates")
+        for a in self.watch_addresses + [self.safe_destination] + self.allowed_destinations:
+            if not a.startswith(ok):
+                raise ValueError(f"address {a} does not look like a {self.network} address")
+        if self.safe_destination in self.watch_addresses:
+            raise ValueError("safe_destination must NOT be one of the watched (possibly compromised) addresses")
+        if self.safe_destination.lower().startswith(("bc1p", "tb1p", "bcrt1p")):
+            log.warning("safe_destination is Taproot (P2TR): its public key is visible on-chain, "
+                        "which is the worst choice against a quantum attacker. Prefer a fresh, never-used P2WPKH.")
+        r = self.responder
+        if not (0 < r.max_fee_fraction <= 1):
+            raise ValueError("responder.max_fee_fraction must be in (0, 1]")
+        if r.bump_multiplier < 1:
+            raise ValueError("responder.bump_multiplier must be >= 1")
+
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+def utcnow() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def sats_to_btc_str(sats: int) -> str:
+    return str((Decimal(sats) / SATS_PER_BTC).quantize(Decimal("0.00000001"), rounding=ROUND_DOWN))
+
+
+def btc_to_sats(btc: Any) -> int:
+    return int((Decimal(str(btc)) * SATS_PER_BTC).to_integral_value())
+
+
+def btc_per_kvb_to_sat_vb(rate: Any) -> float:
+    return float(Decimal(str(rate)) * SATS_PER_BTC / 1000)
+
+
+def tx_vsize(tx: dict) -> int:
+    if tx.get("vsize"):
+        return int(tx["vsize"])
+    return math.ceil(int(tx.get("weight", 0)) / 4) or 1
+
+
+def tx_fee_rate(tx: dict) -> float:
+    return int(tx.get("fee", 0)) / tx_vsize(tx)
+
+
+# --------------------------------------------------------------------------- #
+# Data sources
+# --------------------------------------------------------------------------- #
+class SourceError(Exception):
+    pass
+
+
+class Esplora:
+    """Esplora REST client with failover across several endpoints."""
+
+    def __init__(self, endpoints: list[str], timeout: float = 10.0):
+        self.endpoints = [e.rstrip("/") for e in endpoints]
+        self.timeout = timeout
+        self.session = requests.Session()
+        self.session.headers["User-Agent"] = "btc-watchtower/2.0"
+
+    def get(self, path: str) -> Any:
+        errors = []
+        for base in self.endpoints:
+            try:
+                r = self.session.get(base + path, timeout=self.timeout)
+                if r.status_code == 404:
+                    return None
+                if r.status_code == 429:
+                    errors.append(f"{base}: rate limited")
+                    continue
+                r.raise_for_status()
+                try:
+                    return r.json()
+                except ValueError:
+                    return r.text
+            except requests.RequestException as e:
+                errors.append(f"{base}: {e}")
+        raise SourceError("; ".join(errors))
+
+    def address_txs(self, addr: str) -> list[dict]:
+        # mempool txs first, then up to 25 most recent confirmed
+        return self.get(f"/address/{addr}/txs") or []
+
+    def address_info(self, addr: str) -> dict:
+        return self.get(f"/address/{addr}") or {}
+
+    def tx(self, txid: str) -> Optional[dict]:
+        return self.get(f"/tx/{txid}")
+
+    def outspend(self, txid: str, vout: int) -> dict:
+        return self.get(f"/tx/{txid}/outspend/{vout}") or {}
+
+
+class RPCError(Exception):
+    pass
+
+
+class CoreRPC:
+    def __init__(self, url: str):
+        self.url = url
+        self.session = requests.Session()
+        cookie = os.environ.get("BTC_RPC_COOKIE")
+        if cookie:
+            user, pw = Path(cookie).read_text().strip().split(":", 1)
+        else:
+            user, pw = os.environ.get("BTC_RPC_USER", ""), os.environ.get("BTC_RPC_PASS", "")
+        if not user:
+            raise RPCError("no RPC credentials: set BTC_RPC_COOKIE or BTC_RPC_USER/BTC_RPC_PASS")
+        self.session.auth = (user, pw)
+
+    def call(self, method: str, *params: Any) -> Any:
+        payload = {"jsonrpc": "1.0", "id": "watchtower", "method": method, "params": list(params)}
+        try:
+            r = self.session.post(self.url, json=payload, timeout=30)
+            data = r.json()
+        except (requests.RequestException, ValueError) as e:
+            raise RPCError(f"{method}: transport error: {e}") from e
+        if data.get("error"):
+            raise RPCError(f"{method}: {data['error']}")
+        return data["result"]
+
+
+# --------------------------------------------------------------------------- #
+# Alerting
+# --------------------------------------------------------------------------- #
+class Alerter:
+    def __init__(self, webhooks: list[dict[str, str]]):
+        self.webhooks = webhooks
+        self.session = requests.Session()
+
+    def send(self, message: str, severity: str = "CRITICAL", **details: Any) -> None:
+        full = f"[{utcnow()}] [{severity}] {message}"
+        level = {"INFO": logging.INFO, "WARNING": logging.WARNING}.get(severity, logging.CRITICAL)
+        log.log(level, full)
+        for hook in self.webhooks:
+            kind = hook.get("kind", "generic")
+            if kind == "slack":
+                body = {"text": full}
+            elif kind == "discord":
+                body = {"content": full[:1990]}
+            else:
+                body = {"text": full, "severity": severity, "time": utcnow(), **details}
+            for attempt in range(3):
+                try:
+                    r = self.session.post(hook["url"], json=body, timeout=5)
+                    if r.status_code < 300:
+                        break
+                    log.error("webhook %s returned %s", kind, r.status_code)
+                except requests.RequestException as e:
+                    log.error("webhook %s failed (attempt %d): %s", kind, attempt + 1, e)
+                time.sleep(1.5 * (attempt + 1))
+
+
+# --------------------------------------------------------------------------- #
+# Persistent state
+# --------------------------------------------------------------------------- #
+class State:
+    def __init__(self, path: str):
+        self.path = Path(path)
+        self.seen: set[str] = set()
+        self.incidents: dict[str, dict] = {}
+        self.our_txids: set[str] = set()
+        self.baselined: bool = False
+        if self.path.exists():
+            d = json.loads(self.path.read_text())
+            self.seen = set(d.get("seen", []))
+            self.incidents = d.get("incidents", {})
+            self.our_txids = set(d.get("our_txids", []))
+            self.baselined = d.get("baselined", False)
+
+    def save(self) -> None:
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({
+            "seen": sorted(self.seen),
+            "incidents": self.incidents,
+            "our_txids": sorted(self.our_txids),
+            "baselined": self.baselined,
+        }, indent=2))
+        os.replace(tmp, self.path)
+
+
+def load_authorized(path: str) -> set[str]:
+    """One txid per line; '#' comments allowed. Your team adds a txid here
+    BEFORE broadcasting a legitimate spend so it does not trigger an incident."""
+    p = Path(path)
+    if not p.exists():
+        return set()
+    out = set()
+    for line in p.read_text().splitlines():
+        line = line.split("#", 1)[0].strip().lower()
+        if len(line) == 64:
+            out.add(line)
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Responder (RBF outbid + emergency sweep)
+# --------------------------------------------------------------------------- #
+class Responder:
+    def __init__(self, cfg: Config, rpc: CoreRPC, alerter: Alerter, state: State):
+        self.cfg, self.rc = cfg, cfg.responder
+        self.rpc, self.alert, self.state = rpc, alerter, state
+
+    # ---- preflight -------------------------------------------------------- #
+    def preflight(self) -> None:
+        info = self.rpc.call("getblockchaininfo")
+        chain = {"main": "mainnet", "test": "testnet", "testnet4": "testnet",
+                 "signet": "signet", "regtest": "regtest"}.get(info["chain"], info["chain"])
+        if chain != self.cfg.network:
+            raise RPCError(f"node is on {info['chain']}, config says {self.cfg.network}")
+        if info.get("initialblockdownload"):
+            raise RPCError("node is still syncing")
+        v = self.rpc.call("validateaddress", self.cfg.safe_destination)
+        if not v.get("isvalid"):
+            raise RPCError("safe_destination is not a valid address")
+        missing = []
+        for a in self.cfg.watch_addresses:
+            ai = self.rpc.call("getaddressinfo", a)
+            if not ai.get("ismine"):
+                missing.append(a)
+        if missing:
+            self.alert.send("Responder preflight: Core wallet cannot sign for: " + ", ".join(missing)
+                            + " - those addresses are detect-only", "WARNING")
+        log.info("responder preflight OK (armed=%s)", self.rc.armed)
+
+    # ---- fee helpers ------------------------------------------------------ #
+    def fast_fee_rate(self) -> float:
+        try:
+            est = self.rpc.call("estimatesmartfee", 1, "conservative")
+            if "feerate" in est:
+                return btc_per_kvb_to_sat_vb(est["feerate"])
+        except RPCError as e:
+            log.warning("estimatesmartfee failed: %s", e)
+        return 50.0
+
+    def incremental_relay(self) -> float:
+        return btc_per_kvb_to_sat_vb(self.rpc.call("getnetworkinfo")["incrementalfee"])
+
+    def conflict_totals(self, conflict_txids: set[str]) -> tuple[int, float]:
+        """(total fee incl. descendants in sats, highest feerate sat/vB) of the
+        transactions we must replace, as seen by OUR node's mempool."""
+        total_fee, best_rate = 0, 0.0
+        for t in conflict_txids:
+            try:
+                e = self.rpc.call("getmempoolentry", t)
+            except RPCError:
+                continue  # not in our mempool (maybe already mined / evicted)
+            total_fee += btc_to_sats(e["fees"]["descendant"])
+            best_rate = max(best_rate, btc_to_sats(e["fees"]["modified"]) / e["vsize"])
+        return total_fee, best_rate
+
+    # ---- tx build --------------------------------------------------------- #
+    def _sign(self, inputs: list[dict], total_in: int, fee: int) -> tuple[str, int]:
+        send = total_in - fee
+        if send < DUST_LIMIT_SATS:
+            raise RPCError("output would be dust after fee")
+        raw = self.rpc.call(
+            "createrawtransaction",
+            [{"txid": i["txid"], "vout": i["vout"]} for i in inputs],
+            [{self.cfg.safe_destination: sats_to_btc_str(send)}],
+            0, True,
+        )
+        prevtxs = [{"txid": i["txid"], "vout": i["vout"],
+                    "scriptPubKey": i["scriptpubkey"],
+                    "amount": sats_to_btc_str(i["value"])} for i in inputs]
+        signed = self.rpc.call("signrawtransactionwithwallet", raw, prevtxs)
+        if not signed.get("complete"):
+            raise RPCError(f"wallet could not fully sign: {signed.get('errors')}")
+        dec = self.rpc.call("decoderawtransaction", signed["hex"])
+        # sanity: exactly one output, to the safe destination
+        outs = dec["vout"]
+        if len(outs) != 1 or outs[0]["scriptPubKey"].get("address") != self.cfg.safe_destination:
+            raise RPCError("SANITY FAIL: built tx does not pay only the safe destination")
+        return signed["hex"], int(dec["vsize"])
+
+    def build_replacement(self, inputs: list[dict], conflicts: set[str],
+                          floor_rate: float) -> tuple[str, int, int, float]:
+        total_in = sum(i["value"] for i in inputs)
+        conflict_fee, conflict_rate = self.conflict_totals(conflicts)
+        attacker_rate = max(conflict_rate, floor_rate)
+        target = max(attacker_rate * self.rc.bump_multiplier,
+                     attacker_rate + self.rc.min_bump_sat_vb,
+                     self.fast_fee_rate())
+        incr = self.incremental_relay()
+        cap = int(total_in * self.rc.max_fee_fraction)
+
+        # two-pass: sign once to learn the exact vsize, then set the real fee
+        est_vsize = 11 + 68 * len(inputs) + 43
+        fee = min(math.ceil(target * est_vsize), cap)
+        hex_, vsize = self._sign(inputs, total_in, fee)
+        needed = max(math.ceil(target * vsize),
+                     conflict_fee + math.ceil(incr * vsize) + 1)  # BIP125 rules 3 & 4
+        if needed > cap:
+            if cap <= conflict_fee:
+                raise RPCError(f"cannot outbid within cap: need {needed} sats, cap {cap} sats")
+            needed = cap  # best effort at the cap
+        if needed != fee:
+            hex_, vsize = self._sign(inputs, total_in, needed)
+        return hex_, needed, vsize, needed / vsize
+
+    def broadcast(self, hex_: str) -> Optional[str]:
+        res = self.rpc.call("testmempoolaccept", [hex_], 0)[0]
+        if not res.get("allowed"):
+            raise RPCError(f"testmempoolaccept rejected: {res.get('reject-reason')}")
+        if not self.rc.armed:
+            log.warning("DRY RUN - would broadcast %s", res["txid"])
+            return None
+        # maxfeerate 0 disables Core's own fee sanity cap; ours is max_fee_fraction
+        return self.rpc.call("sendrawtransaction", hex_, 0)
+
+    # ---- incident actions ------------------------------------------------- #
+    def outbid(self, incident: dict, floor_rate: float) -> None:
+        inputs = incident["inputs"]
+        conflicts = set(incident.get("conflicts", [incident["attacker_txid"]]))
+        try:
+            hex_, fee, vsize, rate = self.build_replacement(inputs, conflicts, floor_rate)
+            txid = self.broadcast(hex_)
+        except RPCError as e:
+            self.alert.send(f"OUTBID FAILED for incident {incident['attacker_txid'][:16]}...: {e}\n"
+                            f"MANUAL ACTION: move funds to {self.cfg.safe_destination} NOW", "CRITICAL")
+            return
+        incident["rounds"] = incident.get("rounds", 0) + 1
+        incident["our_fee_rate"] = rate
+        if txid:
+            incident["our_txid"] = txid
+            self.state.our_txids.add(txid)
+            self.alert.send(
+                f"OUTBID BROADCAST (round {incident['rounds']}): {txid}\n"
+                f"  {fee} sats fee, {rate:.1f} sat/vB, {vsize} vB -> {self.cfg.safe_destination}\n"
+                f"  https://mempool.space/tx/{txid}", "CRITICAL")
+        else:
+            self.alert.send(
+                f"DRY RUN: outbid tx passed testmempoolaccept ({fee} sats, {rate:.1f} sat/vB). "
+                f"Responder is NOT armed - broadcast manually or set responder.armed=true", "CRITICAL")
+
+    def sweep_all(self, exclude: set[tuple[str, int]]) -> None:
+        """Move every remaining watched UTXO to the safe address."""
+        try:
+            utxos = self.rpc.call("listunspent", 0, 9999999, self.cfg.watch_addresses, True)
+        except RPCError as e:
+            self.alert.send(f"EMERGENCY SWEEP: listunspent failed: {e}", "CRITICAL")
+            return
+        utxos = [u for u in utxos if (u["txid"], u["vout"]) not in exclude and u.get("spendable", True)]
+        if not utxos:
+            log.info("emergency sweep: nothing else to move")
+            return
+        inputs = [{"txid": u["txid"], "vout": u["vout"],
+                   "scriptpubkey": u["scriptPubKey"], "value": btc_to_sats(u["amount"])} for u in utxos]
+        total = sum(i["value"] for i in inputs)
+        try:
+            rate = self.fast_fee_rate() * self.rc.bump_multiplier
+            hex_, vsize = self._sign(inputs, total, math.ceil(rate * (11 + 68 * len(inputs) + 43)))
+            fee = min(math.ceil(rate * vsize), int(total * self.rc.max_fee_fraction))
+            hex_, vsize = self._sign(inputs, total, fee)
+            txid = self.broadcast(hex_)
+        except RPCError as e:
+            self.alert.send(f"EMERGENCY SWEEP FAILED: {e}\nMANUAL ACTION REQUIRED", "CRITICAL")
+            return
+        if txid:
+            self.state.our_txids.add(txid)
+        self.alert.send(
+            f"EMERGENCY SWEEP {'BROADCAST ' + txid if txid else '(DRY RUN)'}: "
+            f"{len(inputs)} UTXOs, {sats_to_btc_str(total)} BTC -> {self.cfg.safe_destination}",
+            "CRITICAL")
+
+
+# --------------------------------------------------------------------------- #
+# Monitor
+# --------------------------------------------------------------------------- #
+class Watchtower:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.watch = set(cfg.watch_addresses)
+        self.allowed_dest = set(cfg.allowed_destinations) | self.watch | {cfg.safe_destination}
+        self.esplora = Esplora(cfg.esplora_endpoints)
+        self.alert = Alerter(cfg.webhooks)
+        self.state = State(cfg.state_file)
+        self.responder: Optional[Responder] = None
+        self.running = True
+        self.blind_polls = 0
+
+        if cfg.responder.enabled:
+            try:
+                r = Responder(cfg, CoreRPC(cfg.responder.rpc_url), self.alert, self.state)
+                r.preflight()
+                self.responder = r
+            except (RPCError, OSError, ValueError) as e:
+                self.alert.send(f"Responder DISABLED ({e}). Running detect-and-alert only.", "WARNING")
+
+    # ---- quantum exposure audit ------------------------------------------ #
+    def audit_exposure(self) -> None:
+        for a in self.cfg.watch_addresses:
+            try:
+                info = self.esplora.address_info(a)
+            except SourceError as e:
+                log.error("audit failed for %s: %s", a, e)
+                continue
+            cs, ms = info.get("chain_stats", {}), info.get("mempool_stats", {})
+            bal = (cs.get("funded_txo_sum", 0) - cs.get("spent_txo_sum", 0)
+                   + ms.get("funded_txo_sum", 0) - ms.get("spent_txo_sum", 0))
+            spent_before = cs.get("spent_txo_count", 0) + ms.get("spent_txo_count", 0) > 0
+            reasons = []
+            if a.lower().startswith(("bc1p", "tb1p", "bcrt1p")):
+                reasons.append("Taproot output: public key is visible on-chain")
+            if spent_before and bal > 0:
+                reasons.append("address reused: it has spent before, so its public key is public")
+            if reasons and bal > 0:
+                self.alert.send(
+                    f"QUANTUM EXPOSURE: {a} holds {sats_to_btc_str(bal)} BTC and "
+                    + "; ".join(reasons)
+                    + ". Move to a fresh, never-used P2WPKH address.", "WARNING")
+            else:
+                log.info("audit %s: balance %s BTC, %s", a, sats_to_btc_str(bal),
+                         "exposed" if reasons else "public key not exposed")
+
+    # ---- classification -------------------------------------------------- #
+    def our_inputs(self, tx: dict) -> list[dict]:
+        out = []
+        for vin in tx.get("vin", []):
+            p = vin.get("prevout") or {}
+            if p.get("scriptpubkey_address") in self.watch:
+                out.append({"txid": vin["txid"], "vout": vin["vout"],
+                            "scriptpubkey": p["scriptpubkey"], "value": int(p["value"]),
+                            "address": p["scriptpubkey_address"]})
+        return out
+
+    def classify(self, tx: dict, authorized: set[str]) -> str:
+        txid = tx["txid"]
+        if txid in authorized or txid in self.state.our_txids:
+            return "INFO"
+        dests = {o.get("scriptpubkey_address") for o in tx.get("vout", [])}
+        if dests and dests <= self.allowed_dest:
+            return "WARNING"
+        return "CRITICAL"
+
+    # ---- poll ------------------------------------------------------------ #
+    def fetch_all(self) -> dict[str, list[dict]]:
+        results: dict[str, list[dict]] = {}
+        failures = 0
+        with ThreadPoolExecutor(max_workers=min(8, len(self.cfg.watch_addresses))) as ex:
+            futs = {a: ex.submit(self.esplora.address_txs, a) for a in self.cfg.watch_addresses}
+            for a, f in futs.items():
+                try:
+                    results[a] = f.result()
+                except SourceError as e:
+                    failures += 1
+                    log.error("all sources failed for %s: %s", a, e)
+        if failures == len(self.cfg.watch_addresses):
+            self.blind_polls += 1
+            if self.blind_polls == self.cfg.max_blind_polls:
+                self.alert.send(f"MONITOR BLIND: every data source has failed {self.blind_polls} "
+                                f"polls in a row. Addresses are NOT being watched.", "CRITICAL")
+        else:
+            if self.blind_polls >= self.cfg.max_blind_polls:
+                self.alert.send("Monitor recovered: data sources reachable again.", "INFO")
+            self.blind_polls = 0
+        return results
+
+    def baseline(self) -> None:
+        """First run only: mark confirmed history as seen so old spends don't alert.
+        Unconfirmed spends are NOT baselined - they are checked like any new tx."""
+        n = 0
+        for txs in self.fetch_all().values():
+            for tx in txs:
+                if tx.get("status", {}).get("confirmed"):
+                    self.state.seen.add(tx["txid"])
+                    n += 1
+        self.state.baselined = True
+        self.state.save()
+        log.info("baseline: %d confirmed historical txs marked as seen", n)
+
+    def poll_once(self) -> None:
+        authorized = load_authorized(self.cfg.authorized_txids_file)
+        for addr, txs in self.fetch_all().items():
+            for tx in txs:
+                txid = tx.get("txid")
+                if not txid or txid in self.state.seen:
+                    continue
+                ours = self.our_inputs(tx)
+                if not ours:
+                    self.state.seen.add(txid)  # incoming payment
+                    continue
+                self.state.seen.add(txid)
+                self.handle_spend(tx, ours, self.classify(tx, authorized))
+        self.track_incidents(authorized)
+        self.state.save()
+
+    def handle_spend(self, tx: dict, ours: list[dict], level: str) -> None:
+        txid = tx["txid"]
+        confirmed = tx.get("status", {}).get("confirmed", False)
+        value = sum(i["value"] for i in ours)
+        rate = tx_fee_rate(tx)
+        summary = (f"  TxID: {txid}\n"
+                   f"  From: {', '.join(sorted({i['address'] for i in ours}))}\n"
+                   f"  Value: {sats_to_btc_str(value)} BTC  |  fee rate {rate:.1f} sat/vB\n"
+                   f"  To: {', '.join(o.get('scriptpubkey_address') or '?' for o in tx.get('vout', []))}\n"
+                   f"  Status: {'CONFIRMED' if confirmed else 'unconfirmed (mempool)'}\n"
+                   f"  https://mempool.space/tx/{txid}")
+
+        if level == "INFO":
+            log.info("authorized spend seen: %s", txid)
+            return
+        if level == "WARNING":
+            self.alert.send("Unregistered spend to OWN addresses (verify it was you):\n" + summary, "WARNING")
+            return
+
+        self.alert.send("UNAUTHORIZED SPEND DETECTED - possible key compromise\n" + summary
+                        + f"\n  IMMEDIATE TRANSFER TO SAFE ADDRESS IS NECESSARY: {self.cfg.safe_destination}",
+                        "CRITICAL", txid=txid, value_sats=value)
+
+        incident = {"attacker_txid": txid, "conflicts": [txid], "inputs": ours,
+                    "opened": utcnow(), "status": "confirmed_loss" if confirmed else "racing",
+                    "rounds": 0}
+        self.state.incidents[txid] = incident
+
+        if self.responder:
+            if not confirmed:
+                self.responder.outbid(incident, rate)
+            if self.responder.rc.sweep_all_on_incident:
+                self.responder.sweep_all({(i["txid"], i["vout"]) for i in ours})
+        elif not confirmed:
+            self.alert.send(f"No responder available - broadcast a higher-fee replacement of {txid} "
+                            f"by hand (beat {rate:.1f} sat/vB AND its absolute fee).", "CRITICAL")
+        if confirmed:
+            self.alert.send(f"Spend {txid[:16]}... is already CONFIRMED - it cannot be outbid. "
+                            f"Treat ALL keys from the same seed as compromised.", "CRITICAL")
+
+    def track_incidents(self, authorized: set[str]) -> None:
+        """Follow each open race: who currently spends the inputs, and has a block settled it?"""
+        for key, inc in self.state.incidents.items():
+            if inc["status"] != "racing":
+                continue
+            spenders: dict[str, bool] = {}
+            try:
+                for i in inc["inputs"]:
+                    o = self.esplora.outspend(i["txid"], i["vout"])
+                    if o.get("spent") and o.get("txid"):
+                        spenders[o["txid"]] = bool(o.get("status", {}).get("confirmed"))
+            except SourceError as e:
+                log.error("incident tracking failed: %s", e)
+                continue
+
+            ours = self.state.our_txids | authorized
+            hostile = {t: c for t, c in spenders.items() if t not in ours}
+            friendly = {t: c for t, c in spenders.items() if t in ours}
+
+            if any(friendly.values()):
+                inc["status"] = "won"
+                self.alert.send(f"INCIDENT WON: our tx {next(iter(friendly))} confirmed; "
+                                f"funds are at {self.cfg.safe_destination}", "WARNING")
+            elif any(hostile.values()):
+                inc["status"] = "lost"
+                self.alert.send(f"INCIDENT LOST: hostile tx {next(iter(hostile))} confirmed.", "CRITICAL")
+            elif hostile and self.responder:
+                if inc.get("rounds", 0) >= self.responder.rc.max_bump_rounds:
+                    if not inc.get("cap_alerted"):
+                        inc["cap_alerted"] = True
+                        self.alert.send("Max bump rounds reached - attacker still leading. MANUAL DECISION.",
+                                        "CRITICAL")
+                    continue
+                inc["conflicts"] = list(hostile)
+                rates = []
+                for t in hostile:
+                    try:
+                        full = self.esplora.tx(t)
+                        if full:
+                            rates.append(tx_fee_rate(full))
+                    except SourceError:
+                        pass
+                self.alert.send(f"Attacker RE-BID ({', '.join(t[:12] for t in hostile)}). Bumping.", "CRITICAL")
+                self.responder.outbid(inc, max(rates, default=0.0))
+
+    # ---- loop ------------------------------------------------------------ #
+    def run(self) -> None:
+        signal.signal(signal.SIGTERM, lambda *_: setattr(self, "running", False))
+        self.alert.send(f"Watchtower started: {len(self.watch)} addresses, "
+                        f"responder={'ARMED' if self.responder and self.responder.rc.armed else 'dry-run' if self.responder else 'off'}",
+                        "INFO")
+        self.audit_exposure()
+        if not self.state.baselined:
+            self.baseline()
+        last_heartbeat = time.time()
+        while self.running:
+            started = time.time()
+            try:
+                self.poll_once()
+            except Exception as e:  # never let the watchdog die silently
+                log.exception("poll error")
+                self.alert.send(f"Watchtower poll error: {e!r}", "WARNING")
+            if time.time() - last_heartbeat > 3600:
+                log.info("heartbeat: %d seen txs, %d incidents", len(self.state.seen), len(self.state.incidents))
+                last_heartbeat = time.time()
+            time.sleep(max(0.0, self.cfg.poll_interval_seconds - (time.time() - started)))
+        self.state.save()
+        self.alert.send("Watchtower stopped.", "WARNING")
+
+
+# --------------------------------------------------------------------------- #
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", default="watchtower.json")
+    ap.add_argument("--audit-only", action="store_true", help="run the quantum-exposure audit and exit")
+    ap.add_argument("--test-alert", action="store_true", help="send a test alert to every webhook and exit")
+    ap.add_argument("--write-example-config", metavar="PATH")
+    args = ap.parse_args()
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if args.write_example_config:
+        Path(args.write_example_config).write_text(json.dumps(EXAMPLE_CONFIG, indent=2))
+        print(f"wrote {args.write_example_config}")
+        return 0
+
+    cfg = Config.load(args.config)
+    if cfg.log_file:
+        fh = logging.FileHandler(cfg.log_file)
+        fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        logging.getLogger().addHandler(fh)
+
+    if args.test_alert:
+        Alerter(cfg.webhooks).send("Watchtower test alert - please acknowledge", "INFO")
+        return 0
+    if args.audit_only:
+        cfg.responder.enabled = False
+        Watchtower(cfg).audit_exposure()
+        return 0
+
+    wt = Watchtower(cfg)
+    try:
+        wt.run()
+    except KeyboardInterrupt:
+        wt.state.save()
+        print("\nWatchtower stopped.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
