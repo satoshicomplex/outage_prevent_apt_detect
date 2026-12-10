@@ -1,0 +1,728 @@
+#!/usr/bin/env python3
+"""
+SATOSHI COMPLEX  ·  Sentinel
+Ransomware Detection + Defense Framework  —  reference prototype
+BTC Complex Inc.  ·  btccomplex.com / bchcomplex.com
+
+WHAT THIS IS
+------------
+A defensive security coordinator for IoT / endpoint fleets. It watches
+telemetry in real time, recognizes the *behavior* of a ransomware attack as it
+begins (mass encryption, shadow-copy deletion, canary tripwires), and contains
+it fast — while gating its own most destructive responses so a false alarm
+can't take down a healthy production system on its own.
+
+It is DETECTION + DEFENSE only. It contains no code that encrypts, spreads, or
+evades — it recognizes those behaviors in order to stop them.
+
+TWO CHAINS, TWO JOBS  ($BTC + $BCH)   — the model carried through the project
+----------------------------------------------------------------------------
+  · $BCH  — THE REAL-TIME RAIL.  Endpoints pre-fund a credit balance; the hot
+    path deducts credits per packet / per inference / per threat-intel lookup
+    OFF-CHAIN in microseconds, and BCH settles those micro-amounts (near-zero
+    fee, instant 0-conf). Blockchain NEVER sits on the detection path.
+
+  · $BTC  — MONETIZATION + SETTLEMENT.  Confirmed, anonymized indicators of
+    compromise (IoCs) are hashed, anchored on Bitcoin (tamper-evident,
+    timestamped) and sold into the shared threat-intel feed. Batched; it does
+    not need to be instant, which is why it is BTC and not BCH.
+
+CORE SAFETY PRINCIPLE (mirrors FloodGuard's "never fight the driver")
+---------------------------------------------------------------------
+Reversible containment (network isolation, I/O throttling, snapshotting) is
+applied aggressively and automatically, because ransomware is measured in
+seconds. IRREVERSIBLE action (killing a process on a critical, allowlisted
+asset) requires high confidence AND corroboration from independent signals,
+and otherwise escalates to a human instead of acting. The system stops the
+attack without becoming the outage.
+
+STATUS: architecture + runnable simulation. The neural model, payment
+verification, chain anchoring and transport are INTERFACES (stubs). Nothing
+here trains a model, verifies a real payment, or touches a network. A
+production build needs a trained/validated model, real crypto verification,
+mTLS device auth, and a security audit.
+"""
+
+from __future__ import annotations
+from dataclasses import dataclass, field
+from enum import IntEnum
+from collections import defaultdict, deque
+from typing import Optional
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import time
+
+
+# ===========================================================================
+# 1. PAYMENTS / CREDITS  — BCH real-time rail, off-chain hot path
+# ===========================================================================
+
+class PayMethod(IntEnum):
+    BCH = 0      # real-time micro-settlement rail (default)
+    BTC = 1      # monetization / larger settlement
+    USD = 2      # fiat on-ramp for pre-funding
+
+
+@dataclass
+class CreditAccount:
+    device_id: str
+    balance: float                 # off-chain credit units
+    preferred: PayMethod = PayMethod.BCH
+    low_water: float = 100.0       # warn below this
+    last_settlement: float = field(default_factory=time.time)
+
+
+class PaymentVerifier:
+    """
+    Interface to the settlement rails. REAL impl:
+      · BCH  — accept 0-conf under a risk/amount threshold for instant top-ups,
+               require 1 confirmation above it; check the tx pays our address
+               the claimed amount and is not already spent to us (double-credit
+               guard).
+      · BTC  — Lightning (L402-style) or on-chain confirmation for larger buys.
+      · USD  — PSP webhook (Stripe-like) with signature verification.
+    This stub returns True but keeps the replay guard real so the shape is right.
+    """
+    def __init__(self) -> None:
+        self._seen_proofs: set[str] = set()   # replay / double-credit guard
+
+    def verify(self, method: PayMethod, tx_proof: str, amount: float) -> bool:
+        if not tx_proof or amount <= 0:
+            return False
+        if tx_proof in self._seen_proofs:      # same payment can't credit twice
+            return False
+        self._seen_proofs.add(tx_proof)
+        # TODO: real on-chain / PSP verification here.
+        return True
+
+
+class CreditManager:
+    """
+    Off-chain credit ledger. Pre-funded via BCH/BTC/USD; deducted on the hot
+    path in microseconds. Hardened vs the original skeleton: atomic deduction,
+    HMAC-signed receipts, replay-protected top-ups, per-device rate limiting,
+    and a hard floor so a balance can never go negative.
+    """
+    def __init__(self, secret_key: Optional[bytes] = None) -> None:
+        self.accounts: dict[str, CreditAccount] = {}
+        self.verifier = PaymentVerifier()
+        # Receipt-signing key from the environment — never hardcode secrets.
+        self._key = secret_key or os.environ.get(
+            "SENTINEL_RECEIPT_KEY", "dev-only-key").encode()
+        self._topup_times: dict[str, deque] = defaultdict(lambda: deque(maxlen=10))
+
+    def purchase_credits(self, device_id: str, amount: float,
+                         method: PayMethod, tx_proof: str) -> Optional[str]:
+        # Rate-limit top-ups per device (crude anti-abuse).
+        now = time.time()
+        times = self._topup_times[device_id]
+        if len(times) == times.maxlen and now - times[0] < 60:
+            return None                        # too many top-ups in a minute
+        if not self.verifier.verify(method, tx_proof, amount):
+            return None
+        acc = self.accounts.setdefault(
+            device_id, CreditAccount(device_id, 0.0, method))
+        acc.balance += amount
+        acc.last_settlement = now
+        times.append(now)
+        return self._receipt(device_id, amount, acc.balance)
+
+    def deduct(self, device_id: str, cost: float) -> bool:
+        """Atomic, non-negative deduction for a packet / inference / lookup."""
+        acc = self.accounts.get(device_id)
+        if acc is None or cost < 0 or acc.balance < cost:
+            return False
+        acc.balance -= cost
+        return True
+
+    def balance(self, device_id: str) -> float:
+        acc = self.accounts.get(device_id)
+        return acc.balance if acc else 0.0
+
+    def low(self, device_id: str) -> bool:
+        acc = self.accounts.get(device_id)
+        return bool(acc and acc.balance < acc.low_water)
+
+    def _receipt(self, device_id: str, amount: float, new_balance: float) -> str:
+        body = f"{device_id}:{amount}:{new_balance}:{int(time.time())}"
+        sig = hmac.new(self._key, body.encode(), hashlib.sha256).hexdigest()[:16]
+        return f"{body}:{sig}"
+
+
+# ===========================================================================
+# 2. TELEMETRY  — untrusted input, validated and bounded on the way in
+# ===========================================================================
+
+@dataclass
+class Telemetry:
+    device_id: str
+    ts: float
+    # file-system behaviour in the window
+    file_writes: int = 0
+    file_renames: int = 0
+    distinct_new_exts: int = 0
+    mean_write_entropy: float = 0.0     # 0..8 bits/byte; ~>7.8 == encrypted
+    canary_touched: int = 0             # honeypot files touched
+    # host / recovery behaviour
+    shadow_delete_attempts: int = 0     # vssadmin/wbadmin/bcdedit signatures
+    backup_delete_attempts: int = 0
+    ransom_note_hits: int = 0           # suspicious note files across dirs
+    # network behaviour
+    smb_outbound_hosts: int = 0         # distinct hosts via SMB (lateral)
+    # model input
+    process_rarity: float = 0.0         # 0..1 NN "how unusual is this process"
+    critical_asset: bool = False        # allowlisted / production-critical
+
+    MAX_INT = 10_000_000
+
+    @classmethod
+    def from_json(cls, raw: str, device_id: str) -> Optional["Telemetry"]:
+        """Parse a packet from an untrusted stream. Bounded + type-checked."""
+        if len(raw) > 8192:                    # reject oversized frames
+            return None
+        try:
+            d = json.loads(raw)
+            if not isinstance(d, dict):
+                return None
+        except (ValueError, TypeError):
+            return None
+
+        def i(k):   # clamped non-negative int
+            v = d.get(k, 0)
+            return max(0, min(int(v), cls.MAX_INT)) if isinstance(v, (int, float)) else 0
+
+        def f01(k):  # clamped 0..1 float
+            v = d.get(k, 0.0)
+            return max(0.0, min(float(v), 1.0)) if isinstance(v, (int, float)) else 0.0
+
+        ent = d.get("mean_write_entropy", 0.0)
+        ent = max(0.0, min(float(ent), 8.0)) if isinstance(ent, (int, float)) else 0.0
+        return cls(
+            device_id=device_id, ts=time.time(),
+            file_writes=i("file_writes"), file_renames=i("file_renames"),
+            distinct_new_exts=i("distinct_new_exts"), mean_write_entropy=ent,
+            canary_touched=i("canary_touched"),
+            shadow_delete_attempts=i("shadow_delete_attempts"),
+            backup_delete_attempts=i("backup_delete_attempts"),
+            ransom_note_hits=i("ransom_note_hits"),
+            smb_outbound_hosts=i("smb_outbound_hosts"),
+            process_rarity=f01("process_rarity"),
+            critical_asset=bool(d.get("critical_asset", False)),
+        )
+
+
+# ===========================================================================
+# 3. DETECTION ENGINE  — explainable, defense-in-depth
+# ===========================================================================
+
+class Signal(IntEnum):
+    MASS_WRITE = 0
+    HIGH_ENTROPY = 1          # the encryption fingerprint
+    EXT_CHURN = 2
+    CANARY = 3                # decisive: near-zero false positive
+    SHADOW_DELETE = 4         # decisive: classic ransomware precursor
+    BACKUP_TAMPER = 5
+    RANSOM_NOTE = 6
+    LATERAL_SMB = 7
+    PROC_ANOMALY = 8          # the neural-net contribution
+
+
+# Signals that, on their own, justify escalation (very low false-positive).
+DECISIVE = {Signal.CANARY, Signal.SHADOW_DELETE}
+
+
+@dataclass
+class Detection:
+    score: float                 # 0..1 overall
+    confidence: float            # 0..1, grows with independent corroboration
+    fired: list[Signal]
+    reasons: list[str]
+    nn_latency_ms: float
+
+
+class NeuralProcessModel:
+    """Stub for the trained anomaly model. The feature contract is the real
+    deliverable; drop a trained model in behind `rarity`. Runs locally, sub-ms,
+    on the hot path. Its real-time data needs (reputation / signature-feed
+    lookups) are what the $BCH rail pays for per query."""
+    def rarity(self, t: Telemetry) -> tuple[float, float]:
+        t0 = time.perf_counter()
+        # Placeholder: pass through the provided process_rarity feature.
+        score = t.process_rarity
+        return score, (time.perf_counter() - t0) * 1000.0
+
+
+class RansomwareDetector:
+    """
+    Scores a telemetry window against independent behavioural detectors. Each
+    detector recognizes something ransomware DOES; the point is to catch it, and
+    to say WHY (every fired signal is reported for the SOC and the audit log).
+    """
+    WEIGHTS = {
+        Signal.MASS_WRITE:    0.18,
+        Signal.HIGH_ENTROPY:  0.26,   # encrypting many files = strongest tell
+        Signal.EXT_CHURN:     0.14,
+        Signal.CANARY:        0.32,   # tripwire — decisive
+        Signal.SHADOW_DELETE: 0.30,   # recovery sabotage — decisive
+        Signal.BACKUP_TAMPER: 0.20,
+        Signal.RANSOM_NOTE:   0.14,
+        Signal.LATERAL_SMB:   0.15,
+        Signal.PROC_ANOMALY:  0.12,
+    }
+
+    def __init__(self) -> None:
+        self.nn = NeuralProcessModel()
+
+    def evaluate(self, t: Telemetry) -> Detection:
+        fired: list[Signal] = []
+        reasons: list[str] = []
+
+        def fire(sig: Signal, msg: str):
+            fired.append(sig)
+            reasons.append(msg)
+
+        if t.file_writes >= 50:
+            fire(Signal.MASS_WRITE, f"{t.file_writes} file writes in window")
+        if t.mean_write_entropy >= 7.8 and t.file_writes >= 20:
+            fire(Signal.HIGH_ENTROPY,
+                 f"write entropy {t.mean_write_entropy:.2f} bits across {t.file_writes} files (encryption)")
+        if t.distinct_new_exts >= 3 and t.file_renames >= 30:
+            fire(Signal.EXT_CHURN,
+                 f"{t.file_renames} renames into {t.distinct_new_exts} new extensions")
+        if t.canary_touched >= 1:
+            fire(Signal.CANARY, f"{t.canary_touched} honeypot/canary file(s) touched")
+        if t.shadow_delete_attempts >= 1:
+            fire(Signal.SHADOW_DELETE,
+                 f"{t.shadow_delete_attempts} shadow-copy/recovery deletion attempt(s)")
+        if t.backup_delete_attempts >= 1:
+            fire(Signal.BACKUP_TAMPER, f"{t.backup_delete_attempts} backup deletion attempt(s)")
+        if t.ransom_note_hits >= 2:
+            fire(Signal.RANSOM_NOTE, f"{t.ransom_note_hits} ransom-note files across directories")
+        if t.smb_outbound_hosts >= 10:
+            fire(Signal.LATERAL_SMB, f"SMB to {t.smb_outbound_hosts} hosts (lateral movement)")
+
+        nn_score, nn_ms = self.nn.rarity(t)
+        if nn_score >= 0.80:
+            fire(Signal.PROC_ANOMALY, f"process anomaly {nn_score:.2f} (model)")
+
+        score = min(sum(self.WEIGHTS[s] for s in fired), 1.0)
+
+        # Confidence grows with the number of INDEPENDENT signals and is boosted
+        # when a decisive tripwire fired. One noisy signal => low confidence even
+        # if its weight is high; corroboration is what we trust.
+        n = len(fired)
+        confidence = min(0.30 * n + (0.25 if any(s in DECISIVE for s in fired) else 0), 1.0)
+        return Detection(round(score, 3), round(confidence, 3), fired, reasons, round(nn_ms, 3))
+
+
+# ===========================================================================
+# 4. RESPONSE ENGINE  — tiered, gated so a false positive can't cause the outage
+# ===========================================================================
+
+class Action(IntEnum):
+    OBSERVE = 0      # log only
+    MONITOR = 1      # raise logging/sampling on this device
+    ALERT = 2        # page the SOC
+    THROTTLE = 3     # rate-limit file I/O + network for the process (reversible)
+    SNAPSHOT = 4     # take a recovery snapshot now (reversible, additive)
+    ISOLATE = 5      # quarantine host from network (reversible)
+    KILL = 6         # terminate the process (IRREVERSIBLE — gated)
+    ESCALATE_HUMAN = 7  # ask a human instead of taking the irreversible step
+
+
+@dataclass
+class Response:
+    actions: list[Action]
+    detection: Detection
+    note: str
+    requires_confirmation: bool = False
+    processing_ms: float = 0.0        # end-to-end hot-path latency for this packet
+    within_budget: bool = True        # processing_ms <= Sentinel.SUB_SECOND_BUDGET_MS
+    directive_delivered: bool = False # containment pushed back to affected hardware
+    peers_warned: list[str] = field(default_factory=list)  # vulnerable fleet peers advised
+    cisa_report_id: Optional[str] = None                   # CISA incident report, if filed
+
+
+class ResponseEngine:
+    """
+    Decides what to do. Reversible containment is applied aggressively; the one
+    irreversible hammer (KILL) is gated behind high confidence + corroboration,
+    and on a critical allowlisted asset it escalates to a human instead.
+    """
+    ALERT_AT = 0.25
+    CONTAIN_AT = 0.45       # throttle + snapshot
+    ISOLATE_AT = 0.70
+    KILL_AT = 0.85
+
+    def __init__(self, observe_only: bool = False) -> None:
+        self.observe_only = observe_only   # dry-run: never actuate, only report
+
+    def decide(self, t: Telemetry, d: Detection) -> Response:
+        actions: list[Action] = []
+        notes: list[str] = []
+        needs_confirm = False
+
+        decisive = any(s in DECISIVE for s in d.fired)
+        corroborated = len(d.fired) >= 2 or decisive
+
+        if d.score >= self.ALERT_AT:
+            actions += [Action.MONITOR, Action.ALERT]
+        if d.score >= self.CONTAIN_AT:
+            # Reversible + additive: slow the process and snapshot BEFORE anything
+            # drastic, so there is always a recovery point.
+            actions += [Action.SNAPSHOT, Action.THROTTLE]
+        if d.score >= self.ISOLATE_AT and corroborated:
+            actions.append(Action.ISOLATE)   # reversible network quarantine
+            notes.append("network-isolated (reversible)")
+        if d.score >= self.KILL_AT and corroborated:
+            if t.critical_asset:
+                # Never auto-kill a production-critical box on a model's say-so.
+                actions.append(Action.ESCALATE_HUMAN)
+                needs_confirm = True
+                notes.append("KILL withheld on critical asset — human confirm required")
+            else:
+                actions.append(Action.KILL)
+                notes.append("process terminated")
+
+        if not actions:
+            actions = [Action.OBSERVE]
+
+        if self.observe_only:
+            notes.insert(0, "OBSERVE-ONLY mode: would act, but no actuation performed")
+            actions = [a for a in actions if a in (Action.OBSERVE, Action.MONITOR, Action.ALERT)] or [Action.OBSERVE]
+
+        note = "; ".join(notes) if notes else "monitoring"
+        return Response(actions, d, note, requires_confirmation=needs_confirm)
+
+
+# ===========================================================================
+# 5. $BTC THREAT-INTEL MARKET  — anchor + sell anonymized IoCs
+# ===========================================================================
+
+@dataclass
+class IoC:
+    """Anonymized indicator of compromise — no raw telemetry, no identities."""
+    signals: list[str]
+    score: float
+    region: str          # coarse (e.g., ASN/geo bucket), never a device id
+    ts: int
+
+    def payload(self) -> dict:
+        return {"signals": sorted(self.signals), "score": round(self.score, 2),
+                "region": self.region, "ts": self.ts}
+
+    def digest(self) -> str:
+        return hashlib.sha256(
+            json.dumps(self.payload(), sort_keys=True).encode()).hexdigest()
+
+
+class BTCThreatIntelMarket:
+    """Anchor each confirmed IoC's hash on BTC (tamper-evident timestamp) and
+    settle the buyer's fee on BTC. Batched / periodic — not on the hot path.
+    Anchor + settle are stubs."""
+    def __init__(self) -> None:
+        self.ledger: list[dict] = []
+
+    def publish(self, ioc: IoC, buyer_pays_sats: int = 500) -> dict:
+        dg = ioc.digest()
+        entry = {"digest": dg, "chain": "BTC",
+                 "anchor_txid": f"btc_anchor_{dg[:16]}",
+                 "settle_txid": f"btc_settle_{buyer_pays_sats}",
+                 "paid_sats": buyer_pays_sats, "ioc": ioc.payload()}
+        self.ledger.append(entry)
+        return entry
+
+    def summary(self) -> dict:
+        return {"chain": "BTC", "iocs_published": len(self.ledger),
+                "total_sats": sum(e["paid_sats"] for e in self.ledger)}
+
+
+# ===========================================================================
+# 6. VERIFIABLE AUDIT LOG  (SIMBA or chain anchor) — high-confidence events only
+# ===========================================================================
+
+class VerifiableAuditLog:
+    """
+    Tamper-evident log of high-confidence containment events for compliance /
+    IR. Pluggable backend (SIMBA Chain, or a BTC/BCH anchor). Credentials come
+    from the environment, and ONLY classified, non-sensitive summaries are
+    logged — never raw telemetry. Stub.
+    """
+    def __init__(self) -> None:
+        self.client_id = os.environ.get("SIMBA_CLIENT_ID", "")
+        self.enabled = bool(self.client_id)   # off unless configured
+        self.records: list[dict] = []
+
+    def log(self, device_region: str, detection: Detection, actions: list[Action]) -> Optional[str]:
+        # Only log decisive, high-confidence events, and only a summary.
+        if detection.confidence < 0.6:
+            return None
+        rec = {"region": device_region, "score": detection.score,
+               "confidence": detection.confidence,
+               "signals": [s.name for s in detection.fired],
+               "actions": [a.name for a in actions], "ts": int(time.time())}
+        self.records.append(rec)
+        # Real impl: OAuth2 client-credentials -> POST to SIMBA/anchor.
+        return f"audit_{hashlib.sha256(json.dumps(rec, sort_keys=True).encode()).hexdigest()[:16]}"
+
+
+# ===========================================================================
+# 6b. OUTBOUND  — reach the affected hardware, warn vulnerable peers, file CISA
+# ===========================================================================
+
+@dataclass
+class HardwareProfile:
+    model: str
+    firmware: str
+
+
+class HardwareRegistry:
+    """Maps each device to a hardware/firmware profile so the app can find the
+    OTHER devices that share the same vulnerable profile and warn them too."""
+    def __init__(self) -> None:
+        self.devices: dict[str, HardwareProfile] = {}
+
+    def register(self, device_id: str, model: str, firmware: str) -> None:
+        self.devices[device_id] = HardwareProfile(model, firmware)
+
+    def peers_like(self, device_id: str) -> list[str]:
+        me = self.devices.get(device_id)
+        if not me:
+            return []
+        return [d for d, p in self.devices.items()
+                if d != device_id and p.model == me.model and p.firmware == me.firmware]
+
+
+class FleetNotifier:
+    """
+    Closes the loop back to the hardware. Delivers the containment directive to
+    the affected device, and pushes a signature-based advisory to peer devices
+    that share the same vulnerable profile — so the fleet is warned before the
+    same attack reaches them. Stub transport; in production this is the same
+    mTLS channel carrying signed, replay-protected commands.
+    """
+    def __init__(self, registry: HardwareRegistry) -> None:
+        self.registry = registry
+        self.directives: list[dict] = []
+        self.advisories: list[dict] = []
+
+    def push_directive(self, device_id: str, actions: list[Action]) -> bool:
+        self.directives.append({"device": device_id,
+                                "actions": [a.name for a in actions],
+                                "ts": int(time.time())})
+        return True
+
+    def warn_peers(self, device_id: str, ioc: "IoC") -> list[str]:
+        peers = self.registry.peers_like(device_id)
+        for p in peers:
+            self.advisories.append({"device": p, "reason": "same vulnerable profile",
+                                    "indicators": ioc.payload()["signals"],
+                                    "ts": int(time.time())})
+        return peers
+
+
+class CISAReporter:
+    """
+    Files the necessary, minimized incident data to CISA for qualifying
+    ransomware incidents. Under CIRCIA, covered entities must report significant
+    cyber incidents within 72 hours (and ransom payments within 24); filing the
+    machine-readable summary automatically keeps that clock. Endpoint and
+    credentials come from the environment. DATA MINIMIZATION is enforced: only
+    the required incident fields and anonymized indicators are sent — never raw
+    telemetry, device identities, or personal data. Submission is a stub.
+    """
+    def __init__(self) -> None:
+        self.endpoint = os.environ.get("CISA_REPORT_ENDPOINT", "")
+        self.org_id = os.environ.get("CISA_ORG_ID", "")
+        self.enabled = bool(self.endpoint and self.org_id)
+        self.reports: list[dict] = []
+
+    def qualifies(self, d: Detection) -> bool:
+        decisive = any(s in DECISIVE for s in d.fired)
+        return d.confidence >= 0.6 and d.score >= 0.70 and decisive
+
+    def report(self, region: str, d: Detection, actions: list[Action], contained: bool) -> Optional[str]:
+        if not self.qualifies(d):
+            return None
+        rec = {"report_type": "ransomware_incident", "circia_clock_hours": 72,
+               "region": region, "score": d.score, "confidence": d.confidence,
+               "indicators": [s.name for s in d.fired],
+               "containment": [a.name for a in actions], "contained": contained,
+               "ts": int(time.time())}
+        rid = "CISA-" + hashlib.sha256(
+            json.dumps(rec, sort_keys=True).encode()).hexdigest()[:12].upper()
+        rec["report_id"] = rid
+        self.reports.append(rec)
+        # Real impl: authenticated POST to CISA's reporting API; store the ack.
+        return rid
+
+
+# ===========================================================================
+# 7. SENTINEL  — coordinator. Hot path stays off-chain; chain is settlement only
+# ===========================================================================
+
+class Sentinel:
+    # Hot-path credit costs (deducted off-chain, settled later on BCH).
+    COST_PACKET = 0.0001
+    COST_INFERENCE = 0.001
+    # Sub-second contact guarantee: an IoT device's packet is received, scored,
+    # and answered inside this budget. The actual compute is sub-millisecond;
+    # the budget is generous headroom that also covers transport. A packet that
+    # ever breaches it is flagged (within_budget=False) so the SLA is observable.
+    SUB_SECOND_BUDGET_MS = 1000.0
+
+    def __init__(self, observe_only: bool = False) -> None:
+        self.credits = CreditManager()
+        self.detector = RansomwareDetector()
+        self.responder = ResponseEngine(observe_only=observe_only)
+        self.btc = BTCThreatIntelMarket()
+        self.audit = VerifiableAuditLog()
+        self.hw = HardwareRegistry()
+        self.notifier = FleetNotifier(self.hw)
+        self.cisa = CISAReporter()
+
+    def process(self, t: Telemetry, region: str = "asn-7922") -> Optional[Response]:
+        t0 = time.perf_counter()
+        # --- hot path: credits first (off-chain, microseconds), then detect ---
+        if not self.credits.deduct(t.device_id, self.COST_PACKET + self.COST_INFERENCE):
+            return None   # unfunded device: refuse service, signal top-up needed
+
+        detection = self.detector.evaluate(t)
+        response = self.responder.decide(t, detection)
+
+        # Stamp the end-to-end hot-path latency and check the sub-second SLA.
+        # The settlement work below is deliberately OUTSIDE this measurement and,
+        # in production, off this coroutine — it must never add to contact time.
+        response.processing_ms = round((time.perf_counter() - t0) * 1000.0, 4)
+        response.within_budget = response.processing_ms <= self.SUB_SECOND_BUDGET_MS
+
+        # --- reach the affected hardware promptly with the containment directive ---
+        CONTAINMENT = {Action.SNAPSHOT, Action.THROTTLE, Action.ISOLATE, Action.KILL}
+        contained = any(a in CONTAINMENT for a in response.actions)
+        if contained:
+            response.directive_delivered = self.notifier.push_directive(t.device_id, response.actions)
+
+        # --- settlement side (off the hot path, does not count toward latency) ---
+        if detection.score >= self.responder.CONTAIN_AT and detection.confidence >= 0.5:
+            ioc = IoC(signals=[s.name for s in detection.fired],
+                      score=detection.score, region=region, ts=int(time.time()))
+            self.btc.publish(ioc)
+            self.audit.log(region, detection, response.actions)
+            # Warn other devices that share the same vulnerable hardware profile.
+            response.peers_warned = self.notifier.warn_peers(t.device_id, ioc)
+            # File the necessary data to CISA for qualifying ransomware incidents.
+            response.cisa_report_id = self.cisa.report(region, detection, response.actions, contained)
+        return response
+
+    # Transport is an interface. Real impl: an asyncio websockets / FastAPI
+    # server with mTLS device certs, per-device backpressure, bounded frames,
+    # and NO blockchain call anywhere on this coroutine.
+    async def handle_stream(self, websocket, device_id: str):   # pragma: no cover
+        import asyncio
+        while True:
+            try:
+                raw = await asyncio.wait_for(websocket.recv(), timeout=0.05)
+            except asyncio.TimeoutError:
+                continue
+            except Exception:
+                break
+            t = Telemetry.from_json(raw, device_id)
+            if t is None:
+                await websocket.send(json.dumps({"error": "bad_packet"}))
+                continue
+            resp = self.process(t)
+            if resp is None:
+                await websocket.send(json.dumps({"error": "insufficient_credits"}))
+                continue
+            await websocket.send(json.dumps({
+                "score": resp.detection.score,
+                "confidence": resp.detection.confidence,
+                "actions": [a.name for a in resp.actions],
+                "note": resp.note,
+                "balance": self.credits.balance(device_id),
+            }))
+
+
+# ===========================================================================
+# 8. SIMULATION
+# ===========================================================================
+
+def _packet(device_id, **kw) -> Telemetry:
+    return Telemetry(device_id=device_id, ts=time.time(), **kw)
+
+
+def _show(label, resp: Response, bal: float):
+    if resp is None:
+        print(f"  {label:<22} REFUSED (insufficient credits)")
+        return
+    d = resp.detection
+    acts = ", ".join(a.name for a in resp.actions)
+    print(f"  {label:<22} score={d.score:.2f} conf={d.confidence:.2f}  -> {acts}")
+    if d.reasons:
+        print(f"      signals: {', '.join(d.reasons)}")
+    if resp.note and resp.note != 'monitoring':
+        print(f"      note: {resp.note}")
+    if resp.directive_delivered:
+        print("      -> containment directive delivered to affected hardware")
+    if resp.peers_warned:
+        print(f"      -> warned {len(resp.peers_warned)} peer(s) on same vulnerable profile: {resp.peers_warned}")
+    if resp.cisa_report_id:
+        print(f"      -> CISA incident report filed: {resp.cisa_report_id}")
+    print(f"      credits left: {bal:.4f}  ·  latency {resp.processing_ms:.4f} ms "
+          f"(sub-second SLA: {'OK' if resp.within_budget else 'BREACH'})")
+
+
+def demo():
+    s = Sentinel()
+    dev = "edge-cam-0427"
+
+    # Register the fleet's hardware profiles (which boxes are the same + vulnerable).
+    s.hw.register(dev, "SatoshiEdge-X1", "fw-2.3.1")
+    s.hw.register("edge-cam-0431", "SatoshiEdge-X1", "fw-2.3.1")   # same profile -> warned
+    s.hw.register("edge-cam-0588", "SatoshiEdge-X1", "fw-2.3.1")   # same profile -> warned
+    s.hw.register("edge-cam-0999", "SatoshiEdge-X2", "fw-3.0.0")   # different -> not warned
+
+    # Pre-fund the device on the BCH rail.
+    rcpt = s.credits.purchase_credits(dev, 5.0, PayMethod.BCH, tx_proof="bch_tx_demo_001")
+    print(f"BCH top-up receipt: {rcpt}\n")
+
+    print("NORMAL OPERATION")
+    _show("quiet minute", s.process(_packet(dev, file_writes=4, mean_write_entropy=4.1)), s.credits.balance(dev))
+    _show("backup job (benign)", s.process(_packet(dev, file_writes=120, mean_write_entropy=3.0)), s.credits.balance(dev))
+
+    print("\nATTACK BEGINS — encryption burst + recovery sabotage")
+    attack = _packet(dev, file_writes=240, file_renames=240, distinct_new_exts=1,
+                     mean_write_entropy=7.94, canary_touched=3,
+                     shadow_delete_attempts=1, ransom_note_hits=4,
+                     smb_outbound_hosts=14, process_rarity=0.91)
+    _show("ransomware window", s.process(attack), s.credits.balance(dev))
+
+    print("\nSAME ATTACK, but on a CRITICAL / allowlisted production asset")
+    attack_crit = _packet(dev, file_writes=240, file_renames=240, distinct_new_exts=1,
+                          mean_write_entropy=7.94, canary_touched=3,
+                          shadow_delete_attempts=1, ransom_note_hits=4,
+                          smb_outbound_hosts=14, process_rarity=0.91,
+                          critical_asset=True)
+    _show("critical asset", s.process(attack_crit), s.credits.balance(dev))
+
+    print("\nLONE NOISY SIGNAL — big backup, nothing else (should NOT contain)")
+    _show("mass write only", s.process(_packet(dev, file_writes=300, mean_write_entropy=3.2)), s.credits.balance(dev))
+
+    print("\nUNFUNDED DEVICE — hot path refuses service until BCH top-up")
+    _show("no credits", s.process(_packet("rogue-99", file_writes=10)), s.credits.balance("rogue-99"))
+
+    print("\n$BTC THREAT-INTEL MARKET  ·  " + json.dumps(s.btc.summary()))
+    if s.btc.ledger:
+        print("  sample published IoC:")
+        print("  " + json.dumps(s.btc.ledger[0], indent=2).replace("\n", "\n  "))
+    print(f"\nVerifiable audit records (high-confidence only): {len(s.audit.records)}")
+    print(f"Hardware directives delivered: {len(s.notifier.directives)}  ·  "
+          f"peer advisories sent: {len(s.notifier.advisories)}  ·  "
+          f"CISA reports filed: {len(s.cisa.reports)}")
+
+
+if __name__ == "__main__":
+    demo()
