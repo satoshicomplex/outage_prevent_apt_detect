@@ -1,0 +1,440 @@
+#!/usr/bin/env python3
+"""
+SATOSHI COMPLEX · Edge Sentinel (strengthened reference prototype)
+On-device anomaly detector + autonomous local defense.
+BTC Complex Inc. · btccomplex.com / bchcomplex.com
+
+Local hot path only. Remote analysis is optional, credit-gated, and deadline-bounded.
+Detection + reversible containment only — no attack techniques.
+"""
+
+from __future__ import annotations
+from dataclasses import dataclass, field
+from enum import IntEnum
+from collections import deque
+from statistics import median
+from typing import Optional, Dict, List, Any
+import hashlib
+import hmac
+import os
+import time
+import threading
+
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+@dataclass
+class SentinelConfig:
+    window: int = 120
+    warmup: int = 12
+    sigma: float = 4.0
+    min_scale: float = 0.75
+    watch_at: float = 4.0
+    suspect_at: float = 6.0
+    contain_at: float = 9.0
+    burst_window_s: float = 10.0
+    burst_count: int = 3
+    cost_escalation: float = 0.25
+    low_water: float = 2.0
+    remote_deadline_ms: float = 300.0
+    sub_second_budget_ms: float = 1000.0
+    max_escalations_per_min: int = 12
+    voucher_ttl_s: int = 86400 * 7  # 7 days
+
+
+# ---------------------------------------------------------------------------
+# Prepaid credits — offline HMAC vouchers with expiry + audit
+# ---------------------------------------------------------------------------
+
+def issue_voucher(device_id: str, amount: float, nonce: str, key: bytes,
+                  issued_at: Optional[float] = None) -> str:
+    """Settlement-side helper (demo only). Real system issues after BCH payment."""
+    ts = int(issued_at or time.time())
+    # Fixed 6-decimal precision to avoid float string issues
+    amt = f"{amount:.6f}"
+    body = f"{device_id}:{amt}:{nonce}:{ts}"
+    sig = hmac.new(key, body.encode(), hashlib.sha256).hexdigest()
+    return f"{body}:{sig}"
+
+
+class PrepaidCredits:
+    def __init__(self, device_id: str, config: SentinelConfig,
+                 key: Optional[bytes] = None) -> None:
+        self.device_id = device_id
+        self.config = config
+        self.balance = 0.0
+        self._key = key or os.environ.get("SENTINEL_VOUCHER_KEY", "dev-only-key").encode()
+        self._redeemed: set[str] = set()
+        self._lock = threading.Lock()
+        self.audit: List[str] = []  # simple in-memory trail
+
+    def _audit(self, msg: str) -> None:
+        self.audit.append(f"{time.time():.0f} {msg}")
+
+    def redeem(self, voucher: str) -> bool:
+        try:
+            device_id, amt_s, nonce, ts_s, sig = voucher.rsplit(":", 4)
+            amount = float(amt_s)
+            issued = int(ts_s)
+        except (ValueError, AttributeError):
+            return False
+        if device_id != self.device_id or amount <= 0:
+            return False
+        if time.time() - issued > self.config.voucher_ttl_s:
+            return False
+        expect = hmac.new(self._key,
+                          f"{device_id}:{amt_s}:{nonce}:{ts_s}".encode(),
+                          hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expect, sig):
+            return False
+        with self._lock:
+            if nonce in self._redeemed:
+                return False
+            self._redeemed.add(nonce)
+            self.balance += amount
+            self._audit(f"redeem +{amount:.6f} nonce={nonce[:8]}")
+        return True
+
+    def debit(self, cost: float) -> bool:
+        if cost < 0:
+            return False
+        with self._lock:
+            if self.balance < cost:
+                return False
+            self.balance -= cost
+            self._audit(f"debit -{cost:.6f}")
+        return True
+
+    def reward(self, amount: float) -> float:
+        if amount <= 0:
+            return self.balance
+        with self._lock:
+            self.balance += amount
+            self._audit(f"reward +{amount:.6f}")
+            return self.balance
+
+    def low(self) -> bool:
+        return self.balance < self.config.low_water
+
+
+# ---------------------------------------------------------------------------
+# Robust detector
+# ---------------------------------------------------------------------------
+
+class RobustDetector:
+    def __init__(self, config: SentinelConfig) -> None:
+        self.config = config
+        self.baseline: deque[float] = deque(maxlen=config.window)
+        self.consecutive_anom = 0
+
+    def score(self, x: float) -> float:
+        if len(self.baseline) < self.config.warmup:
+            self.baseline.append(x)
+            return 0.0
+        med = median(self.baseline)
+        mad = median(abs(s - med) for s in self.baseline)
+        scale = max(1.4826 * mad, self.config.min_scale)
+        z = (x - med) / scale
+        return max(0.0, z)
+
+    def observe(self, x: float) -> tuple[float, bool]:
+        z = self.score(x)
+        is_anom = z > self.config.sigma
+        if is_anom:
+            self.consecutive_anom += 1
+        else:
+            # mild decay so a long quiet period can recover from prior noise
+            self.consecutive_anom = max(0, self.consecutive_anom - 1)
+            self.baseline.append(x)
+        return z, is_anom
+
+    def drift(self) -> bool:
+        return self.consecutive_anom >= self.config.window
+
+
+# ---------------------------------------------------------------------------
+# Deterministic rules (data-driven, defensive only)
+# ---------------------------------------------------------------------------
+
+class RuleEngine:
+    SUSPICIOUS_SPAWNS = {
+        "cmd.exe", "powershell.exe", "pwsh.exe", "certutil.exe",
+        "whoami.exe", "rundll32.exe", "net.exe", "bitsadmin.exe"
+    }
+    URI_ENTROPY_MAX = 4.6
+
+    def evaluate(self, ctx: Dict[str, Any]) -> List[str]:
+        if not ctx:
+            return []
+        triggers: List[str] = []
+        spawn = str(ctx.get("spawn_process", "")).lower().strip()
+        if spawn in self.SUSPICIOUS_SPAWNS and ctx.get("parent_is_webserver"):
+            triggers.append(f"web_shell_spawn:{spawn}")
+        if ctx.get("machine_key_read"):
+            triggers.append("machine_key_memory_access")
+        try:
+            ue = float(ctx.get("uri_entropy") or 0.0)
+            if ue > self.URI_ENTROPY_MAX:
+                triggers.append(f"high_uri_entropy:{ue:.2f}")
+        except (TypeError, ValueError):
+            pass
+        # Additional general defensive signals
+        if int(ctx.get("unexpected_child_count") or 0) > 3:
+            triggers.append("high_unexpected_children")
+        if float(ctx.get("new_outbound_rate") or 0.0) > 50.0:
+            triggers.append("high_new_outbound")
+        return triggers
+
+
+# ---------------------------------------------------------------------------
+# Decision types
+# ---------------------------------------------------------------------------
+
+class Tier(IntEnum):
+    OK = 0
+    WATCH = 1
+    SUSPECT = 2
+    CONTAIN = 3
+
+
+class LocalAction(IntEnum):
+    NONE = 0
+    LOG = 1
+    RAISE_SAMPLING = 2
+    THROTTLE = 3
+    SNAPSHOT = 4
+    ISOLATE = 5
+
+
+@dataclass
+class EdgeEvent:
+    ts: float
+    metrics: dict
+    scores: dict
+    tier: Tier
+    fired: List[str]
+    triggers: List[str] = field(default_factory=list)
+    local_actions: List[LocalAction] = field(default_factory=list)
+    escalated: bool = False
+    remote_verdict: Optional[str] = None
+    bounty_units: float = 0.0
+    processing_ms: float = 0.0
+    within_budget: bool = True
+
+    def digest(self) -> str:
+        body = f"{sorted(self.fired)}:{self.tier.name}:{int(self.ts)}"
+        return hashlib.sha256(body.encode()).hexdigest()
+
+
+@dataclass
+class RemoteVerdict:
+    reachable: bool
+    verdict: str
+    recommended: LocalAction
+    latency_ms: float
+    bounty_units: float = 0.0
+
+
+class RemoteLink:
+    def __init__(self, config: SentinelConfig,
+                 simulate_latency_ms: float = 40.0, reachable: bool = True) -> None:
+        self.config = config
+        self.simulate_latency_ms = simulate_latency_ms
+        self.reachable = reachable
+
+    def analyze(self, event: EdgeEvent) -> RemoteVerdict:
+        if not self.reachable or self.simulate_latency_ms > self.config.remote_deadline_ms:
+            return RemoteVerdict(False, "unreachable_or_timeout", LocalAction.NONE,
+                                 self.simulate_latency_ms)
+        novel = bool(event.triggers)
+        rec = LocalAction.ISOLATE if event.tier >= Tier.SUSPECT else LocalAction.RAISE_SAMPLING
+        verdict = "malicious_automated_exploit" if novel else "confirmed_suspicious"
+        bounty = 0.15 if novel else 0.0
+        return RemoteVerdict(True, verdict, rec, self.simulate_latency_ms, bounty)
+
+
+# ---------------------------------------------------------------------------
+# Edge Sentinel
+# ---------------------------------------------------------------------------
+
+class EdgeSentinel:
+    def __init__(self, device_id: str, metric_names: List[str],
+                 config: Optional[SentinelConfig] = None,
+                 remote: Optional[RemoteLink] = None) -> None:
+        self.config = config or SentinelConfig()
+        self.device_id = device_id
+        self.detectors = {m: RobustDetector(self.config) for m in metric_names}
+        self.rules = RuleEngine()
+        self.credits = PrepaidCredits(device_id, self.config)
+        self.remote = remote or RemoteLink(self.config)
+        self.forensics: deque[EdgeEvent] = deque(maxlen=256)
+        self._anom_times: deque[float] = deque(maxlen=64)
+        self._escalation_times: deque[float] = deque(maxlen=64)
+        self.stats = {"observes": 0, "escalations": 0, "local_contains": 0}
+
+    def observe(self, metrics: dict, context: Optional[dict] = None) -> EdgeEvent:
+        t0 = time.perf_counter()
+        self.stats["observes"] += 1
+        scores: Dict[str, float] = {}
+        fired: List[str] = []
+        worst = 0.0
+
+        for name, det in self.detectors.items():
+            if name not in metrics:
+                continue
+            try:
+                z, is_anom = det.observe(float(metrics[name]))
+            except (TypeError, ValueError):
+                continue
+            scores[name] = round(z, 2)
+            worst = max(worst, z)
+            if is_anom:
+                fired.append(name)
+            if det.drift():
+                fired.append(f"{name}:DRIFT(needs re-baseline)")
+
+        triggers = self.rules.evaluate(context or {})
+        fired.extend(triggers)
+
+        tier = (Tier.CONTAIN if worst >= self.config.contain_at else
+                Tier.SUSPECT if worst >= self.config.suspect_at else
+                Tier.WATCH if worst >= self.config.watch_at else Tier.OK)
+        if triggers:
+            tier = Tier.CONTAIN
+
+        now = time.time()
+        if tier >= Tier.WATCH or triggers:
+            self._anom_times.append(now)
+        burst = sum(1 for ts in self._anom_times if now - ts <= self.config.burst_window_s)
+        if burst >= self.config.burst_count:
+            fired.append(f"burst:{burst}/{int(self.config.burst_window_s)}s")
+            tier = max(tier, Tier.CONTAIN)
+
+        ev = EdgeEvent(ts=now, metrics=dict(metrics), scores=scores,
+                       tier=tier, fired=fired, triggers=triggers)
+
+        self._local_response(ev)
+        if tier >= Tier.SUSPECT:
+            self._try_escalate(ev)
+
+        ev.processing_ms = round((time.perf_counter() - t0) * 1000.0, 4)
+        ev.within_budget = ev.processing_ms <= self.config.sub_second_budget_ms
+        self.forensics.append(ev)
+        if ev.tier == Tier.CONTAIN:
+            self.stats["local_contains"] += 1
+        return ev
+
+    def _local_response(self, ev: EdgeEvent) -> None:
+        if ev.tier == Tier.OK:
+            ev.local_actions = [LocalAction.NONE]
+        elif ev.tier == Tier.WATCH:
+            ev.local_actions = [LocalAction.LOG, LocalAction.RAISE_SAMPLING]
+        elif ev.tier == Tier.SUSPECT:
+            ev.local_actions = [LocalAction.SNAPSHOT, LocalAction.THROTTLE]
+        else:
+            ev.local_actions = [LocalAction.SNAPSHOT, LocalAction.THROTTLE, LocalAction.ISOLATE]
+
+    def _try_escalate(self, ev: EdgeEvent) -> None:
+        now = time.time()
+        recent = sum(1 for ts in self._escalation_times if now - ts <= 60.0)
+        if recent >= self.config.max_escalations_per_min:
+            ev.remote_verdict = "skipped: escalation rate limit"
+            return
+        if not self.credits.debit(self.config.cost_escalation):
+            ev.remote_verdict = "skipped: no credits (local defense active)"
+            if LocalAction.THROTTLE not in ev.local_actions:
+                ev.local_actions.append(LocalAction.THROTTLE)
+            return
+        self._escalation_times.append(now)
+        self.stats["escalations"] += 1
+        verdict = self.remote.analyze(ev)
+        ev.escalated = True
+        if not verdict.reachable:
+            self.credits.balance += self.config.cost_escalation  # refund
+            ev.remote_verdict = "unreachable: local defense active"
+            if LocalAction.ISOLATE not in ev.local_actions and ev.tier >= Tier.SUSPECT:
+                ev.local_actions.append(LocalAction.ISOLATE)
+            return
+        ev.remote_verdict = (f"{verdict.verdict} -> {verdict.recommended.name} "
+                             f"({verdict.latency_ms:.0f} ms)")
+        if verdict.recommended not in ev.local_actions and verdict.recommended != LocalAction.NONE:
+            ev.local_actions.append(verdict.recommended)
+        if verdict.bounty_units > 0:
+            self.credits.reward(verdict.bounty_units)
+            ev.bounty_units = verdict.bounty_units
+            ev.remote_verdict += f" · +{verdict.bounty_units:.2f} BCH IOC bounty"
+
+
+# ---------------------------------------------------------------------------
+# Demo
+# ---------------------------------------------------------------------------
+
+def _show(ev: EdgeEvent, bal: float):
+    acts = ", ".join(a.name for a in ev.local_actions)
+    worst = max(ev.scores.values()) if ev.scores else 0.0
+    print(f"  metrics={ev.metrics}  worst={worst:.1f}  tier={ev.tier.name:<8} -> {acts}")
+    if ev.fired:
+        print(f"      fired: {ev.fired}")
+    if ev.remote_verdict:
+        print(f"      remote: {ev.remote_verdict}")
+    print(f"      credits: {bal:.2f}  ·  {ev.processing_ms:.4f} ms "
+          f"(budget: {'OK' if ev.within_budget else 'BREACH'})")
+
+
+def demo():
+    cfg = SentinelConfig()
+    key = os.environ.get("SENTINEL_VOUCHER_KEY", "dev-only-key").encode()
+    dev = "device_001"
+    s = EdgeSentinel(dev, ["req_per_s", "failed_logins", "proc_spawns"], cfg)
+
+    v = issue_voucher(dev, 2.0, "bch-pay-001", key)
+    print("voucher redeemed:", s.credits.redeem(v), "balance:", s.credits.balance, "\n")
+
+    print("NORMAL baseline")
+    for r, fl, ps in [(1.2, 0, 1), (1.5, 1, 0), (0.9, 0, 1), (1.1, 0, 2),
+                      (1.3, 1, 1), (1.0, 0, 0), (1.4, 0, 1), (1.1, 1, 1),
+                      (0.8, 0, 0), (1.2, 0, 1), (1.3, 0, 1), (1.0, 1, 1)]:
+        s.observe({"req_per_s": r, "failed_logins": fl, "proc_spawns": ps})
+    print("  (baseline established)\n")
+
+    print("GRADED RESPONSE")
+    _show(s.observe({"req_per_s": 5.0, "failed_logins": 0, "proc_spawns": 1}), s.credits.balance)
+    _show(s.observe({"req_per_s": 7.5, "failed_logins": 0, "proc_spawns": 1}), s.credits.balance)
+
+    print("\nSHARP SPIKE")
+    _show(s.observe({"req_per_s": 14.0, "failed_logins": 1, "proc_spawns": 1}), s.credits.balance)
+
+    print("\nWEB-SHELL RULE + bounty")
+    _show(s.observe({"req_per_s": 2.0, "failed_logins": 0, "proc_spawns": 3},
+                    context={"spawn_process": "powershell.exe", "parent_is_webserver": True,
+                             "machine_key_read": True, "uri_entropy": 4.9}),
+          s.credits.balance)
+
+    print("\nSUSTAINED ATTACK (not learned into baseline)")
+    for i in range(6):
+        _show(s.observe({"req_per_s": 16.0 + i, "failed_logins": 25, "proc_spawns": 9}),
+              s.credits.balance)
+
+    print("\nCLOUD UNREACHABLE")
+    s.remote.reachable = False
+    _show(s.observe({"req_per_s": 22.0, "failed_logins": 30, "proc_spawns": 11}), s.credits.balance)
+
+    print("\nOUT OF CREDITS")
+    s.credits.balance = 0.0
+    s.remote.reachable = True
+    _show(s.observe({"req_per_s": 25.0, "failed_logins": 40, "proc_spawns": 12}), s.credits.balance)
+
+    print("\nRECOVERY")
+    for r in (1.3, 1.1, 1.2):
+        ev = s.observe({"req_per_s": r, "failed_logins": 0, "proc_spawns": 1})
+    _show(ev, s.credits.balance)
+
+    print(f"\nstats: {s.stats}")
+    print(f"forensics: {len(s.forensics)} · last digest: {s.forensics[-1].digest()[:24]}…")
+    print(f"credit audit (last 3): {s.credits.audit[-3:]}")
+
+
+if __name__ == "__main__":
+    demo()
